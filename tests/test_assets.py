@@ -1,6 +1,8 @@
 """Tiny mocked HTTPS responses exercise downloads without network or models."""
 
+from dataclasses import replace
 import hashlib
+from http.client import IncompleteRead
 import io
 import json
 from pathlib import Path
@@ -15,12 +17,27 @@ import pytest
 from rlbppred import assets
 
 
-@pytest.mark.parametrize("name,filename", [("mlp-weights", "model.safetensors"),
-                                           ("mlp-manifest", "model.json")])
-def test_frozen_model_urls_use_main_software_repository(name, filename):
-    assert assets.ASSETS[name].url == (
-        "https://github.com/callmest/RLBPPred/releases/download/v0.2.0/" + filename
+@pytest.mark.parametrize("name,filename,file_id,size,digest", [
+    ("mlp-weights", "model.safetensors", "1374c30fe92c9c9ce5952f68522f795e",
+     949_122_160, "e9f2db20805d6212606851a29e69b8d286ba443b8ae0e2f22872060e963ac3b5"),
+    ("mlp-manifest", "model.json", "ca4bd0fa92f2c0bfbc06923f8cdca96d",
+     1012, "82458d98d41b694861c24911a8554564e59a49adf471eb034a44d8da94d9c247"),
+])
+def test_frozen_model_pins_with_sciencedb_primary_and_github_fallback(
+        name, filename, file_id, size, digest):
+    asset = assets.ASSETS[name]
+    assert asset.filename == filename
+    assert asset.size == size
+    assert asset.sha256 == digest
+    assert asset.url == f"https://china.scidb.cn/download?fileId={file_id}"
+    assert asset.fallback_urls == (
+        f"https://github.com/callmest/RLBPPred/releases/download/v0.2.0/{filename}",
     )
+
+
+@pytest.mark.parametrize("name", ["saprot", "foldseek-darwin", "foldseek-linux-avx2"])
+def test_third_party_assets_do_not_use_rlbppred_mirror(name):
+    assert not assets.ASSETS[name].fallback_urls
 
 
 class Response(io.BytesIO):
@@ -52,6 +69,125 @@ def tiny_assets(monkeypatch):
     monkeypatch.setattr(assets, "build_opener", lambda handler: SimpleNamespace(open=open_response))
     monkeypatch.setattr(assets.time, "sleep", lambda delay: None)
     return data, descriptions, calls
+
+
+@pytest.fixture
+def tiny_mirrors(tiny_assets):
+    data, descriptions, _ = tiny_assets
+    for name in ("mlp-weights", "mlp-manifest"):
+        descriptions[name] = replace(
+            descriptions[name], url=f"https://primary.example/{name}",
+            fallback_urls=(f"https://fallback.example/{name}",),
+        )
+    return data, descriptions
+
+
+def test_model_download_uses_only_the_primary_when_it_succeeds(
+        tmp_path, tiny_mirrors, monkeypatch):
+    data, descriptions = tiny_mirrors
+    calls = []
+
+    def open_response(request, timeout):
+        calls.append(request.full_url)
+        name = request.full_url.rsplit("/", 1)[1]
+        assert request.full_url == descriptions[name].url
+        return Response(data[name], url=request.full_url)
+
+    monkeypatch.setattr(assets, "build_opener", lambda handler: SimpleNamespace(open=open_response))
+    model, cache = tmp_path / "model", tmp_path / "cache"
+    assert assets.download_model(model, cache_dir=cache, progress=False) == model
+    assert calls == [descriptions[name].url for name in ("mlp-weights", "mlp-manifest")]
+    for name in ("mlp-weights", "mlp-manifest"):
+        assert (model / descriptions[name].filename).read_bytes() == data[name]
+
+
+@pytest.mark.parametrize("name", ["mlp-weights", "mlp-manifest"])
+@pytest.mark.parametrize("failure,primary_attempts", [
+    ("timeout", 2), ("not-found", 1), ("bad-hash", 1),
+    ("bad-length", 1), ("truncated", 1), ("interrupted", 2),
+])
+def test_primary_failure_uses_verified_fallback(
+        tmp_path, tiny_mirrors, monkeypatch, name, failure, primary_attempts):
+    data, descriptions = tiny_mirrors
+    asset = descriptions[name]
+    expected = data[name]
+    calls = []
+
+    class InterruptedResponse(Response):
+        def read(self, *args, **kwargs):
+            if self.tell():
+                raise IncompleteRead(b"")
+            return super().read(1)
+
+    def open_response(request, timeout):
+        url = request.full_url
+        calls.append(url)
+        assert not list(tmp_path.iterdir())  # Earlier attempts must leave no partial files.
+        if url == asset.fallback_urls[0]:
+            return Response(expected, url=url)
+        assert url == asset.url
+        if failure == "timeout":
+            raise TimeoutError("read timed out")
+        if failure == "not-found":
+            raise HTTPError(url, 404, "not found", {}, None)
+        if failure == "bad-hash":
+            return Response(b"!" * len(expected), url=url)
+        if failure == "bad-length":
+            return Response(expected, url=url, content_length=len(expected) + 1)
+        if failure == "interrupted":
+            return InterruptedResponse(expected, url=url)
+        return Response(expected[:-1], url=url, content_length=len(expected))
+
+    monkeypatch.setattr(assets, "build_opener", lambda handler: SimpleNamespace(open=open_response))
+    output = assets.download_asset(name, tmp_path, retries=1, progress=False)
+    assert output.read_bytes() == expected
+    assert calls == [asset.url] * primary_attempts + list(asset.fallback_urls)
+    assert list(tmp_path.iterdir()) == [output]
+
+
+def test_exhausted_sources_do_not_publish(tmp_path, tiny_mirrors, monkeypatch):
+    data, descriptions = tiny_mirrors
+    name = "mlp-weights"
+    asset = descriptions[name]
+    calls = []
+
+    def open_response(request, timeout):
+        url = request.full_url
+        calls.append(url)
+        if url == asset.url:
+            return Response(b"!" * len(data[name]), url=url)
+        raise HTTPError(url, 404, "not found", {}, None)
+
+    monkeypatch.setattr(assets, "build_opener", lambda handler: SimpleNamespace(open=open_response))
+    with pytest.raises(RuntimeError, match="primary[.]example:.*fallback[.]example:"):
+        assets.download_asset(name, tmp_path, retries=1, progress=False)
+    assert calls == [asset.url, *asset.fallback_urls]
+    assert not list(tmp_path.iterdir())
+
+
+def test_mirrored_asset_concurrent_publication_does_not_try_backup(
+        tmp_path, tiny_mirrors, monkeypatch):
+    data, descriptions = tiny_mirrors
+    name = "mlp-weights"
+    asset = descriptions[name]
+    calls = []
+
+    def open_response(request, timeout):
+        calls.append(request.full_url)
+        return Response(data[name], url=request.full_url)
+
+    def publish(temporary, destination):
+        destination.write_bytes(b"concurrent file")
+        raise FileExistsError("concurrent file")
+
+    monkeypatch.setattr(assets, "build_opener", lambda handler: SimpleNamespace(open=open_response))
+    monkeypatch.setattr(assets, "_publish_file", publish)
+    with pytest.raises(RuntimeError, match="concurrent file"):
+        assets.download_asset(name, tmp_path, retries=1, progress=False)
+    assert calls == [asset.url]
+    output = tmp_path / asset.filename
+    assert output.read_bytes() == b"concurrent file"
+    assert list(tmp_path.iterdir()) == [output]
 
 
 def test_download_then_verified_cache_reuse(tmp_path, tiny_assets):

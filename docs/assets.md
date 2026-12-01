@@ -1,9 +1,9 @@
 # Fixed assets and offline setup
 
-Software v0.3.1, v0.3.0 and v0.2.1 use the same pretrained
-assets. The frozen MLP files are in **model release v0.2.0** in
-[callmest/RLBPPred](https://github.com/callmest/RLBPPred);
-their file contents, sizes and hashes are unchanged. Training and paper
+Software v0.3.2 uses the same pretrained assets as v0.3.1, v0.3.0 and
+v0.2.1. For the MLP, setup tries [ScienceDB V1](https://doi.org/10.57760/sciencedb.01c8a)
+first and falls back to the [GitHub v0.2.0 model release](https://github.com/callmest/RLBPPred/releases/tag/v0.2.0).
+The file contents, sizes and hashes are unchanged. Training and paper
 reproduction are maintained separately in
 [callmest/RLBPPred-paper-code](https://github.com/callmest/RLBPPred-paper-code).
 
@@ -39,27 +39,35 @@ pickle fallback, alternative encoder, incomplete parameter loading or random
 initialization of embedding layers is permitted. Only the unused contact
 prediction head, absent from this official checkpoint, is explicitly disabled.
 
-## Strict MLP
+## MLP model
 
-Download these two files from the
-[v0.2.0 model release](https://github.com/callmest/RLBPPred/releases/tag/v0.2.0),
-not from an untrusted third party:
+To fetch just the MLP files, run `rlbppred setup --components model`.
+Setup verifies the size and SHA-256 of each file before installing it.
+SaProt and Foldseek still come from their respective upstream sources.
+
+For a manual installation, download **both** files into the same directory.
+You can use either source for either file:
+
+| File | ScienceDB (primary) | GitHub v0.2.0 (backup) |
+|---|---|---|
+| `model.json` | [Download](https://china.scidb.cn/download?fileId=ca4bd0fa92f2c0bfbc06923f8cdca96d) | [Download](https://github.com/callmest/RLBPPred/releases/download/v0.2.0/model.json) |
+| `model.safetensors` | [Download](https://china.scidb.cn/download?fileId=1374c30fe92c9c9ce5952f68522f795e) | [Download](https://github.com/callmest/RLBPPred/releases/download/v0.2.0/model.safetensors) |
+
+For example, to download from ScienceDB and verify and install the files:
 
 ```bash
 mkdir strict-saprot-af2-mlp-v1
 curl --fail --location \
-  https://github.com/callmest/RLBPPred/releases/download/v0.2.0/model.json \
+  'https://china.scidb.cn/download?fileId=ca4bd0fa92f2c0bfbc06923f8cdca96d' \
   --output strict-saprot-af2-mlp-v1/model.json
 curl --fail --location \
-  https://github.com/callmest/RLBPPred/releases/download/v0.2.0/model.safetensors \
+  'https://china.scidb.cn/download?fileId=1374c30fe92c9c9ce5952f68522f795e' \
   --output strict-saprot-af2-mlp-v1/model.safetensors
 rlbppred model install --source strict-saprot-af2-mlp-v1
 ```
 
-Do not commit these large files into Git. A local code wheel does not embed
-them. `rlbppred setup --components model` is the simpler equivalent with fixed
-download hashes. MLP weights are below GitHub's per-Release-asset limit but above
-the ordinary-Git file limit. No Zenodo host or DOI is part of this release.
+Use the [ScienceDB DOI](https://doi.org/10.57760/sciencedb.01c8a) to cite the
+model deposit. A local code wheel does not include the model files.
 
 ## Foldseek
 
@@ -80,7 +88,7 @@ equivalent to the pinned configuration. Linux AVX2 CPU support is a prerequisite
 
 ## Cache and offline use
 
-For an offline v0.3.1 installation, prepare a wheel directory on an online machine
+For an offline v0.3.2 installation, prepare a wheel directory on an online machine
 with the **same OS, architecture and Python version** as the offline machine.
 From the tagged checkout, run:
 
@@ -91,7 +99,7 @@ python -m pip wheel --find-links https://download.pytorch.org/whl/cpu/torch/ --w
 Copy `wheelhouse` to the offline machine, then install without using an index:
 
 ```bash
-python -m pip install --no-index --find-links wheelhouse 'rlbppred[fasta]==0.3.1'
+python -m pip install --no-index --find-links wheelhouse 'rlbppred[fasta]==0.3.2'
 ```
 
 The wheels contain the software, not the model files. Copy the verified model

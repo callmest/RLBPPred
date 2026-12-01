@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import ctypes
 import errno
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -35,9 +36,11 @@ class Asset:
     url: str
     size: int
     sha256: str
+    fallback_urls: tuple[str, ...] = ()
 
 
 _RELEASE = "https://github.com/callmest/RLBPPred/releases/download/v0.2.0"
+_SCIDB = "https://china.scidb.cn/download?fileId="
 ASSETS = {
     "saprot": Asset(
         "SaProt_650M_AF2.pt",
@@ -46,12 +49,14 @@ ASSETS = {
         CHECKPOINT_BYTES, CHECKPOINT_SHA256,
     ),
     "mlp-weights": Asset(
-        "model.safetensors", f"{_RELEASE}/model.safetensors", 949_122_160,
+        "model.safetensors", f"{_SCIDB}1374c30fe92c9c9ce5952f68522f795e", 949_122_160,
         "e9f2db20805d6212606851a29e69b8d286ba443b8ae0e2f22872060e963ac3b5",
+        (f"{_RELEASE}/model.safetensors",),
     ),
     "mlp-manifest": Asset(
-        "model.json", f"{_RELEASE}/model.json", 1012,
+        "model.json", f"{_SCIDB}ca4bd0fa92f2c0bfbc06923f8cdca96d", 1012,
         "82458d98d41b694861c24911a8554564e59a49adf471eb034a44d8da94d9c247",
+        (f"{_RELEASE}/model.json",),
     ),
     "foldseek-darwin": Asset(
         "foldseek-osx-universal-10-941cd33.tar.gz",
@@ -117,13 +122,72 @@ def _publish_file(temporary, destination):
     os.link(temporary, destination)
 
 
+class _TransportFailure(RuntimeError):
+    def __init__(self, error, *, retryable):
+        super().__init__(str(error))
+        self.retryable = retryable
+
+
+def _network_call(method, *args, **kwargs):
+    """Separate network failures from local file or publication failures."""
+    try:
+        return method(*args, **kwargs)
+    except HTTPError as exc:
+        exc.close()
+        raise _TransportFailure(exc, retryable=exc.code in {408, 429, 500, 502, 503, 504}) from exc
+    except (URLError, OSError, HTTPException) as exc:
+        raise _TransportFailure(exc, retryable=True) from exc
+
+
+def _download_attempt(opener, url, name, asset, directory, destination, *, timeout, progress):
+    request = Request(url, headers={"User-Agent": f"RLBPPred/{__version__}", "Accept-Encoding": "identity"})
+    temporary = None
+    try:
+        with _network_call(opener.open, request, timeout=timeout) as response:
+            _https(response.geturl())
+            content_length = response.headers.get("Content-Length")
+            if content_length is not None and int(content_length) != asset.size:
+                raise ValueError(f"{name}: server Content-Length does not match the pinned size")
+            digest, total, last_report = hashlib.sha256(), 0, 0
+            with tempfile.NamedTemporaryFile(mode="w+b", prefix=".asset-", dir=directory,
+                                              delete=False) as handle:
+                temporary = Path(handle.name)
+                if progress:
+                    print(f"Downloading {name} from {urlparse(url).hostname} ({asset.size:,} bytes)",
+                          file=sys.stderr)
+                while True:
+                    block = _network_call(response.read, 8 * 1024 * 1024)
+                    if not block:
+                        break
+                    total += len(block)
+                    if total > asset.size:
+                        raise ValueError(f"{name}: download exceeded the pinned byte size")
+                    handle.write(block)
+                    digest.update(block)
+                    if progress and total - last_report >= 128 * 1024 * 1024:
+                        print(f"{name}: {total:,}/{asset.size:,} bytes", file=sys.stderr)
+                        last_report = total
+                if total != asset.size or digest.hexdigest() != asset.sha256:
+                    raise ValueError(f"{name}: downloaded size or SHA-256 mismatch; no asset was published")
+                handle.flush()
+                os.fsync(handle.fileno())
+        _publish_file(temporary, destination)
+        if progress:
+            print(f"Verified {name}", file=sys.stderr)
+        return destination
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def download_asset(name, cache_dir, *, timeout=60, retries=2, progress=True):
     """Explicitly download one named pinned asset, or verify and reuse its cache.
 
     Recognized names are the keys of ``ASSETS``. Unknown names, partial or corrupt
     existing files, and symlinks fail; this function never silently repairs or
-    overwrites an existing cache entry. ``retries`` counts additional attempts
-    after transient HTTPS transport/server failures, not integrity failures.
+    overwrites an existing cache entry. Sources are tried in order, with
+    ``retries`` additional attempts per source after transient network failures.
+    All sources must satisfy the same byte size and SHA-256.
     """
     if name not in ASSETS:
         raise ValueError(f"Unknown asset {name!r}; choose from {', '.join(sorted(ASSETS))}")
@@ -132,62 +196,43 @@ def download_asset(name, cache_dir, *, timeout=60, retries=2, progress=True):
     if isinstance(retries, bool) or not isinstance(retries, int) or not 0 <= retries <= 5:
         raise ValueError("retries must be an integer between zero and five")
     asset = ASSETS[name]
-    _https(asset.url)
+    sources = (asset.url, *asset.fallback_urls)
+    for url in sources:
+        _https(url)
     directory = _directory(cache_dir)
     destination = directory / asset.filename
     if destination.exists() or destination.is_symlink():
         return _validate_file(destination, asset)
     opener = build_opener(_HTTPSRedirect())
-    for attempt in range(retries + 1):
-        temporary = None
-        try:
-            request = Request(asset.url, headers={"User-Agent": f"RLBPPred/{__version__}", "Accept-Encoding": "identity"})
-            with opener.open(request, timeout=timeout) as response:
-                _https(response.geturl())
-                content_length = response.headers.get("Content-Length")
-                if content_length is not None and int(content_length) != asset.size:
-                    raise ValueError(f"{name}: server Content-Length does not match the pinned size")
-                digest, total, last_report = hashlib.sha256(), 0, 0
-                with tempfile.NamedTemporaryFile(mode="w+b", prefix=".asset-", dir=directory,
-                                                  delete=False) as handle:
-                    temporary = Path(handle.name)
+    failures = []
+    for index, url in enumerate(sources):
+        host = urlparse(url).hostname
+        if index and progress:
+            print(f"{name}: trying backup source {host}", file=sys.stderr)
+        for attempt in range(retries + 1):
+            try:
+                return _download_attempt(opener, url, name, asset, directory, destination,
+                                         timeout=timeout, progress=progress)
+            except _TransportFailure as exc:
+                if exc.retryable and attempt < retries:
                     if progress:
-                        print(f"Downloading {name} ({asset.size:,} bytes)", file=sys.stderr)
-                    while True:
-                        block = response.read(8 * 1024 * 1024)
-                        if not block:
-                            break
-                        total += len(block)
-                        if total > asset.size:
-                            raise ValueError(f"{name}: download exceeded the pinned byte size")
-                        handle.write(block)
-                        digest.update(block)
-                        if progress and total - last_report >= 128 * 1024 * 1024:
-                            print(f"{name}: {total:,}/{asset.size:,} bytes", file=sys.stderr)
-                            last_report = total
-                    if total != asset.size or digest.hexdigest() != asset.sha256:
-                        raise ValueError(f"{name}: downloaded size or SHA-256 mismatch; no asset was published")
-                    handle.flush()
-                    os.fsync(handle.fileno())
-            _publish_file(temporary, destination)
-            if progress:
-                print(f"Verified {name}", file=sys.stderr)
-            return destination
-        except (HTTPError, URLError, TimeoutError, OSError) as exc:
-            # Do not retry exclusive-publication conflicts or permanent HTTP
-            # errors (in particular an unreleased GitHub asset's 404).
-            retryable = not isinstance(exc, (FileExistsError, PermissionError))
-            if isinstance(exc, HTTPError):
-                retryable = exc.code in {408, 429, 500, 502, 503, 504}
-            if not retryable or attempt == retries:
+                        print(f"Retrying {name} from {host} after a transient download failure",
+                              file=sys.stderr)
+                    time.sleep(min(attempt + 1, 2))
+                    continue
+                failures.append((host, exc))
+                break
+            except ValueError as exc:
+                if len(sources) == 1:
+                    raise
+                failures.append((host, exc))
+                break
+            except OSError as exc:
+                # Disk errors or exclusive-publication conflicts are local;
+                # downloading again from a different server cannot fix them.
                 raise RuntimeError(f"Cannot download {name}: {exc}") from exc
-            if progress:
-                print(f"Retrying {name} after a transient download failure", file=sys.stderr)
-            time.sleep(min(attempt + 1, 2))
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
-    raise RuntimeError(f"Cannot download {name}")  # Defensive; loop always returns or raises.
+    details = "; ".join(f"{host}: {exc}" for host, exc in failures)
+    raise RuntimeError(f"Cannot download {name}: {details}") from failures[-1][1]
 
 
 def download_saprot(cache_dir, **kwargs):

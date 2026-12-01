@@ -4,14 +4,14 @@
 
 ## Installation
 
-Install RLBPPred from source as shown below. PyPI and Bioconda packages are planned but are not available for v0.3.1.
+Install RLBPPred from source as shown below. PyPI and Bioconda packages are planned but are not available for v0.3.2.
 
-Use Python 3.10–3.13. Install [v0.3.1](https://github.com/callmest/RLBPPred/releases/tag/v0.3.1) from source to run the bundled examples:
+Use Python 3.10–3.13. Install [v0.3.2](https://github.com/callmest/RLBPPred/releases/tag/v0.3.2) from source to run the bundled examples:
 
 ```bash
 conda create -n rlbppred python=3.10
 conda activate rlbppred
-git clone --branch v0.3.1 --depth 1 https://github.com/callmest/RLBPPred.git
+git clone --branch v0.3.2 --depth 1 https://github.com/callmest/RLBPPred.git
 cd RLBPPred
 python -m pip install --find-links https://download.pytorch.org/whl/cpu/torch/ '.[fasta]'
 rlbppred setup
@@ -20,6 +20,8 @@ rlbppred setup
 The package requires PyTorch 2.10.0: the `+cpu` build on Linux/Windows or the native, non-CUDA wheel on Apple Silicon. The link in the install command lets pip find those builds; CUDA and ROCm wheels do not satisfy the dependency. Prediction runs on CPU.
 
 The `fasta` extra supports both sequence and structure inputs. Setup downloads and verifies about 3.6 GB of pretrained assets once. Foldseek is bundled for macOS and for Linux x86-64 CPUs with AVX2 support.
+
+Setup downloads the MLP model from [ScienceDB](https://doi.org/10.57760/sciencedb.01c8a) first and falls back to the [GitHub model release](https://github.com/callmest/RLBPPred/releases/tag/v0.2.0) if needed. Both sources use the same pinned SHA-256 checksums. See [manual downloads and offline setup](docs/assets.md) for details.
 
 ## Usage
 
