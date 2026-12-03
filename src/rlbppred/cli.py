@@ -36,8 +36,9 @@ def parser():
     p = argparse.ArgumentParser(description='Predict R-loop-binding scores from FASTA, a structure file, or existing embeddings.')
     p.add_argument('--version', action='version', version=f'rlbppred {__version__}')
     subs = p.add_subparsers(dest='command', required=True)
-    setup = subs.add_parser('setup', help='Explicitly download and verify fixed pretrained assets (about 3.6 GB)')
+    setup = subs.add_parser('setup', help='Install fixed pretrained assets from the S3 ZIP (about 3.33 GB)')
     setup.add_argument('--components', choices=['all', 'model', 'encoder', 'foldseek'], default='all')
+    setup.add_argument('--archive', type=Path, help='Install from an existing rlbp.zip without downloading')
     setup.add_argument('--assets-dir', type=Path, default=default_assets_dir())
     setup.add_argument('--model-dir', type=Path, default=default_model_dir())
     fasta = subs.add_parser('predict-fasta', help='Alias for predict --fasta (AlphaFold DB lookup only)', allow_abbrev=False)
@@ -78,14 +79,9 @@ def parser():
 def _run(args):
     if args.command == 'setup':
         from . import assets
-        installed = {}
-        if args.components in ('all', 'model'):
-            installed['model'] = str(assets.download_model(args.model_dir, cache_dir=args.assets_dir))
-        if args.components in ('all', 'encoder'):
-            installed['encoder'] = str(assets.download_saprot(args.assets_dir))
-        if args.components in ('all', 'foldseek'):
-            installed['foldseek'] = str(assets.download_foldseek(args.assets_dir))
-        print(json.dumps(installed, indent=2))
+        installed = assets.setup_from_bundle(args.assets_dir, args.model_dir,
+                                             components=args.components, archive=args.archive)
+        print(json.dumps({name: str(path) for name, path in installed.items()}, indent=2))
         return 0
     if args.command in ('predict-fasta', 'predict'):
         pdb = getattr(args, 'pdb', None)

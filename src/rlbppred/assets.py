@@ -7,6 +7,7 @@ rather than overwritten. Large files are streamed, not loaded into memory.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 import ctypes
 import errno
@@ -25,6 +26,7 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+from zipfile import BadZipFile, ZipFile
 
 from . import __version__
 from .encoder import CHECKPOINT_BYTES, CHECKPOINT_REVISION, CHECKPOINT_SHA256
@@ -42,6 +44,10 @@ class Asset:
 _RELEASE = "https://github.com/callmest/RLBPPred/releases/download/v0.2.0"
 _SCIDB = "https://china.scidb.cn/download?fileId="
 ASSETS = {
+    "bundle": Asset(
+        "rlbp.zip", "https://rlbppred.s3-accelerate.amazonaws.com/models/rlbp.zip", 3_326_722_384,
+        "d3c13ff5c13e3715b3573653dea331c01381e6d8c7c44a3e28128735028a1e91",
+    ),
     "saprot": Asset(
         "SaProt_650M_AF2.pt",
         "https://huggingface.co/westlake-repl/SaProt_650M_AF2/resolve/"
@@ -73,6 +79,14 @@ _FOLDSEEK_BINARIES = {
     "foldseek-darwin": (41_955_896, "1b446bbece6b01cf0a50b28419f353522204f44a10a5872462f8ad400d9aadab"),
     "foldseek-linux-avx2": (29_402_960, "4db94a7825d409e416643772860ddf7cfe328d582679b47e6dffda7df4d41ea0"),
 }
+_BUNDLE_MEMBERS = {
+    "saprot": "SaProt_650M_AF2.pt",
+    "mlp-weights": "model.safetensors",
+    "mlp-manifest": "model.json",
+    "foldseek-darwin": "foldseek-osx-universal.tar.gz",
+    "foldseek-linux-avx2": "foldseek-linux-avx2.tar.gz",
+}
+_BUNDLE_DOCUMENTS = {"LICENSE", "MODEL_CARD.md", "SHA256SUMS"}
 
 
 def _https(url):
@@ -267,22 +281,26 @@ def _publish_directory(source, destination):
         raise OSError(error, os.strerror(error), str(destination))
 
 
-def _copy_verified(source, destination, asset):
+def _write_verified(reader, writer, asset, *, problem):
     digest, size = hashlib.sha256(), 0
-    with source.open("rb") as reader, destination.open("xb") as writer:
-        for block in iter(lambda: reader.read(8 * 1024 * 1024), b""):
-            size += len(block)
-            if size > asset.size:
-                raise ValueError(f"{asset.filename} cache changed during copying")
-            writer.write(block)
-            digest.update(block)
-        writer.flush()
-        os.fsync(writer.fileno())
+    for block in iter(lambda: reader.read(8 * 1024 * 1024), b""):
+        size += len(block)
+        if size > asset.size:
+            raise ValueError(problem)
+        writer.write(block)
+        digest.update(block)
     if size != asset.size or digest.hexdigest() != asset.sha256:
-        raise ValueError(f"{asset.filename} cache changed during copying")
+        raise ValueError(problem)
+    writer.flush()
+    os.fsync(writer.fileno())
 
 
-def download_model(model_dir, *, cache_dir=None, **kwargs):
+def _copy_verified(source, destination, asset):
+    with source.open("rb") as reader, destination.open("xb") as writer:
+        _write_verified(reader, writer, asset, problem=f"{asset.filename} cache changed during copying")
+
+
+def _install_model(model_dir, write_member):
     """Install only the two verified strict-MLP release files into a new directory.
 
     An already complete, exact two-file directory is verified and reused. Other
@@ -292,26 +310,35 @@ def download_model(model_dir, *, cache_dir=None, **kwargs):
     requested = Path(model_dir).expanduser()
     if requested.is_symlink():
         raise ValueError("Model directory must not be a symbolic link")
-    expected = [ASSETS["mlp-weights"], ASSETS["mlp-manifest"]]
+    names = ("mlp-weights", "mlp-manifest")
+    expected = [ASSETS[name] for name in names]
     if requested.exists():
         if not requested.is_dir() or {path.name for path in requested.iterdir()} != {asset.filename for asset in expected}:
             raise FileExistsError("Model target exists and is not an exact two-file inference bundle")
         for asset in expected:
             _validate_file(requested / asset.filename, asset)
         return requested.resolve()
-    cache = cache_dir if cache_dir is not None else Path.home() / ".cache" / "rlbppred" / "assets"
-    sources = [download_asset(name, cache, **kwargs) for name in ("mlp-weights", "mlp-manifest")]
     requested.parent.mkdir(parents=True, exist_ok=True)
     destination = requested.resolve()
     staging = Path(tempfile.mkdtemp(prefix=".rlbppred-model-", dir=destination.parent))
     try:
-        for source, asset in zip(sources, expected):
-            _copy_verified(source, staging / asset.filename, asset)
+        for name, asset in zip(names, expected):
+            write_member(name, staging / asset.filename)
         _publish_directory(staging, destination)
     finally:
         if staging.exists():
             shutil.rmtree(staging)
     return destination
+
+
+def download_model(model_dir, *, cache_dir=None, **kwargs):
+    """Install the verified two-file model using the legacy per-file downloader."""
+    cache = cache_dir if cache_dir is not None else Path.home() / ".cache" / "rlbppred" / "assets"
+
+    def write_member(name, destination):
+        _copy_verified(download_asset(name, cache, **kwargs), destination, ASSETS[name])
+
+    return _install_model(model_dir, write_member)
 
 
 def _foldseek_platform(platform, machine):
@@ -359,7 +386,7 @@ def _extract_foldseek(archive_path, output, binary_asset):
         output.chmod(0o755)
 
 
-def download_foldseek(cache_dir, *, platform=None, machine=None, **kwargs):
+def _install_foldseek(cache_dir, get_archive, *, platform=None, machine=None):
     """Install a pinned Foldseek binary, returning cache_dir/foldseek/bin/foldseek.
 
     macOS arm64/x86_64 uses the universal release; Linux x86_64 uses AVX2.
@@ -401,7 +428,7 @@ def download_foldseek(cache_dir, *, platform=None, machine=None, **kwargs):
         if stat.S_IMODE(binary.stat().st_mode) != 0o755:
             raise ValueError("Cached Foldseek binary must retain its executable mode 755")
         return binary
-    archive_path = download_asset(name, root / "archives", **kwargs)
+    archive_path = get_archive(name, root / "archives")
     staging = Path(tempfile.mkdtemp(prefix=".foldseek-", dir=root))
     try:
         _extract_foldseek(archive_path, staging / "bin" / "foldseek", binary_asset)
@@ -415,3 +442,84 @@ def download_foldseek(cache_dir, *, platform=None, machine=None, **kwargs):
         if staging.exists():
             shutil.rmtree(staging)
     return binary
+
+
+def download_foldseek(cache_dir, *, platform=None, machine=None, **kwargs):
+    """Install the pinned Foldseek binary using the legacy per-file downloader."""
+    def get_archive(name, directory):
+        return download_asset(name, directory, **kwargs)
+
+    return _install_foldseek(cache_dir, get_archive, platform=platform, machine=machine)
+
+
+def _validate_bundle_layout(bundle):
+    expected = set(_BUNDLE_MEMBERS.values()) | _BUNDLE_DOCUMENTS
+    infos = bundle.infolist()
+    if len(infos) != len(expected) or {info.filename for info in infos} != expected:
+        raise ValueError("rlbp.zip must contain exactly the expected flat members with no duplicates")
+    for info in infos:
+        mode = stat.S_IFMT(info.external_attr >> 16) if info.create_system == 3 else 0
+        if info.is_dir() or mode not in (0, stat.S_IFREG) or info.flag_bits & 1:
+            raise ValueError("rlbp.zip accepts only regular, unencrypted files")
+    for name, member in _BUNDLE_MEMBERS.items():
+        if bundle.getinfo(member).file_size != ASSETS[name].size:
+            raise ValueError(f"rlbp.zip member {member} does not match the pinned size")
+
+
+def setup_from_bundle(assets_dir, model_dir, *, components="all", archive=None):
+    """Install the selected components from one authenticated S3 ZIP or a local copy.
+
+    Download at most one ZIP, only when a selected component needs it. Never
+    extract arbitrary paths or overwrite an existing installed component.
+    """
+    if components not in ("all", "model", "encoder", "foldseek"):
+        raise ValueError(f"Unknown setup component: {components}")
+    if components in ("all", "foldseek"):
+        _foldseek_platform(None, None)
+    installed = {}
+    with ExitStack() as stack:
+        bundle = None
+
+        def open_bundle():
+            nonlocal bundle
+            if bundle is None:
+                if archive is None:
+                    path = download_asset("bundle", assets_dir)
+                else:
+                    path = _validate_file(Path(archive).expanduser(), ASSETS["bundle"])
+                try:
+                    opened = stack.enter_context(ZipFile(path))
+                    _validate_bundle_layout(opened)
+                except BadZipFile as exc:
+                    raise ValueError(f"Invalid ZIP archive: {path}") from exc
+                bundle = opened
+            return bundle
+
+        def write_member(name, path):
+            member = _BUNDLE_MEMBERS[name]
+            try:
+                with open_bundle().open(member) as reader, path.open("xb") as writer:
+                    _write_verified(reader, writer, ASSETS[name],
+                                    problem=f"ZIP member {member} has the wrong size or SHA-256")
+            except BadZipFile as exc:
+                raise ValueError(f"Invalid ZIP member: {member}") from exc
+
+        def cache_member(name, directory):
+            destination = _directory(directory) / ASSETS[name].filename
+            if destination.exists() or destination.is_symlink():
+                return _validate_file(destination, ASSETS[name])
+            with tempfile.TemporaryDirectory(prefix=".rlbppred-zip-", dir=destination.parent) as staging:
+                path = Path(staging) / destination.name
+                write_member(name, path)
+                _publish_file(path, destination)
+            return destination
+
+        if archive is not None:
+            open_bundle()
+        if components in ("all", "model"):
+            installed["model"] = _install_model(model_dir, write_member)
+        if components in ("all", "encoder"):
+            installed["encoder"] = cache_member("saprot", assets_dir)
+        if components in ("all", "foldseek"):
+            installed["foldseek"] = _install_foldseek(assets_dir, cache_member)
+    return installed

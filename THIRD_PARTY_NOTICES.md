@@ -1,19 +1,21 @@
 # Third-party sources
 
-The original package and strict MLP weights are distributed by callmest under
-the MIT license. They do not redistribute SaProt or Foldseek weights/binaries
-inside the wheel or Git tree. The explicit setup command retrieves fixed files
-from their upstream publishers; their original terms apply.
+The RLBPPred package and strict MLP weights are distributed by callmest under
+the MIT license. The wheel and Git tree do not include the third-party binaries
+or weights. The separate S3 asset ZIP contains fixed copies of the original
+SaProt encoder and Foldseek releases; their upstream terms still apply.
 
 - [SaProt source](https://github.com/westlake-repl/SaProt) and
   [fixed encoder repository](https://huggingface.co/westlake-repl/SaProt_650M_AF2/tree/1b8cddd7bad34f6f5627422b4908309840c78fef).
-  SaProt's source is MIT licensed. Its AA+3Di alphabet/loading convention is
-  implemented here for representation compatibility. The unused contact
-  prediction head is omitted; all embedding-producing parameters load strictly.
+  SaProt's source and the fixed encoder checkpoint are MIT licensed. Its
+  AA+3Di alphabet/loading convention is implemented here for representation
+  compatibility. The unused contact prediction head is omitted; all
+  embedding-producing parameters load strictly.
 - [fair-esm](https://github.com/facebookresearch/esm), MIT, version 2.0.0;
   the separately named ESM-C `esm` package is not a substitute.
 - [Foldseek](https://github.com/steineggerlab/foldseek), GPL-3.0;
-  [license](https://github.com/steineggerlab/foldseek/blob/10-941cd33/LICENSE.md).
+  [license](https://github.com/steineggerlab/foldseek/blob/10-941cd33/LICENSE.md)
+  and [corresponding source](https://github.com/steineggerlab/foldseek/tree/10-941cd33).
   It runs as an external executable, pinned to release 10-941cd33 by setup.
 - [AlphaFold Protein Structure Database](https://alphafold.ebi.ac.uk/): structures
   and metadata are retrieved from the official service and retain its terms

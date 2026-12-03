@@ -4,14 +4,12 @@
 
 ## Installation
 
-Install RLBPPred from source as shown below. PyPI and Bioconda packages are planned but are not available for v0.3.2.
-
-Use Python 3.10–3.13. Install [v0.3.2](https://github.com/callmest/RLBPPred/releases/tag/v0.3.2) from source to run the bundled examples:
+Install the current source with Python 3.10–3.13:
 
 ```bash
 conda create -n rlbppred python=3.10
 conda activate rlbppred
-git clone --branch v0.3.2 --depth 1 https://github.com/callmest/RLBPPred.git
+git clone --depth 1 https://github.com/callmest/RLBPPred.git
 cd RLBPPred
 python -m pip install --find-links https://download.pytorch.org/whl/cpu/torch/ '.[fasta]'
 rlbppred setup
@@ -19,9 +17,9 @@ rlbppred setup
 
 The package requires PyTorch 2.10.0: the `+cpu` build on Linux/Windows or the native, non-CUDA wheel on Apple Silicon. The link in the install command lets pip find those builds; CUDA and ROCm wheels do not satisfy the dependency. Prediction runs on CPU.
 
-The `fasta` extra supports both sequence and structure inputs. Setup downloads and verifies about 3.6 GB of pretrained assets once. Foldseek is bundled for macOS and for Linux x86-64 CPUs with AVX2 support.
+The `fasta` extra supports both sequence and structure inputs. On first setup, RLBPPred downloads and verifies one [S3 bundle, `rlbp.zip` (3.33 GB)](https://rlbppred.s3-accelerate.amazonaws.com/models/rlbp.zip), with no AWS account or CLI required. It installs SaProt, the MLP model, and Foldseek for macOS or Linux x86-64 with AVX2. Allow at least 8 GB for the asset bundle and installed files.
 
-Setup downloads the MLP model from [ScienceDB](https://doi.org/10.57760/sciencedb.01c8a) first and falls back to the [GitHub model release](https://github.com/callmest/RLBPPred/releases/tag/v0.2.0) if needed. Both sources use the same pinned SHA-256 checksums. See [manual downloads and offline setup](docs/assets.md) for details.
+Already have the ZIP? Run `rlbppred setup --archive ./rlbp.zip` to install it offline. See [checksums and offline setup](docs/assets.md) and [third-party sources and licenses](THIRD_PARTY_NOTICES.md).
 
 ## Usage
 
@@ -98,7 +96,7 @@ The score is rounded here. `probability` is the mean ensemble score, not a calib
 ## Documentation
 
 - [Model card](MODEL_CARD.md) and [validation results](VALIDATION.md) — training data, screening cutoff, and checks against reference predictions.
-- [Installation and offline setup](docs/assets.md) — model downloads, versions, checksums, and cache locations.
+- [Installation and offline setup](docs/assets.md) — S3 bundle, versions, checksums, and cache locations.
 - [Example inputs](examples/README.md) — file sources and requirements for local structures.
 - [RLBPPred-paper-code](https://github.com/callmest/RLBPPred-paper-code) — training and analysis code for reproducing the paper.
 - [MIT license](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md).

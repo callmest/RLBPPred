@@ -305,24 +305,26 @@ def test_pdb_only_pipeline_receipt_and_csv(source, pipeline, monkeypatch, capsys
     assert (pipeline["output"]/"predictions.csv").read_text().splitlines()[1].startswith(score_id+",0.72,")
 
 
-def test_setup_model_dispatch_uses_requested_asset_cache(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("offline", [False, True])
+def test_setup_dispatch_uses_requested_cache_and_archive(tmp_path, monkeypatch, capsys, offline):
     from rlbppred import assets
 
     asset_cache = tmp_path / "requested-assets"
     model_dir = tmp_path / "requested-model"
+    archive_path = tmp_path / "downloaded.zip" if offline else None
     calls = []
 
-    def download_model(destination, *, cache_dir):
-        calls.append((destination, cache_dir))
-        return destination
+    def setup_from_bundle(assets_dir, destination, *, components, archive):
+        calls.append((assets_dir, destination, components, archive))
+        return {"model": destination}
 
-    monkeypatch.setattr(assets, "download_model", download_model)
-    monkeypatch.setattr(assets, "download_saprot", lambda *a, **k: pytest.fail("model-only setup fetched encoder"))
-    monkeypatch.setattr(assets, "download_foldseek", lambda *a, **k: pytest.fail("model-only setup fetched Foldseek"))
-    code = cli.main(["setup", "--components", "model", "--assets-dir", str(asset_cache),
-                     "--model-dir", str(model_dir)])
+    monkeypatch.setattr(assets, "setup_from_bundle", setup_from_bundle)
+    cmd = ["setup", "--components", "model", "--assets-dir", str(asset_cache), "--model-dir", str(model_dir)]
+    if archive_path is not None:
+        cmd.extend(["--archive", str(archive_path)])
+    code = cli.main(cmd)
     assert code == 0
-    assert calls == [(model_dir, asset_cache)]
+    assert calls == [(asset_cache, model_dir, "model", archive_path)]
     assert json.loads(capsys.readouterr().out) == {"model": str(model_dir)}
     assert not asset_cache.exists()
     assert not model_dir.exists()
