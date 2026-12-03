@@ -7,6 +7,8 @@ import json
 import stat
 import tarfile
 from types import SimpleNamespace
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from zipfile import ZipFile
 
 import pytest
@@ -147,14 +149,39 @@ def test_setup_progress_leaves_stdout_as_json(tmp_path, tiny_bundle, capsys, off
     result = capsys.readouterr()
     assert json.loads(result.out) == {"model": str(model.resolve())}
     assert "\r" not in result.err
+    assert urlparse(assets.ASSETS["bundle"].url).hostname not in result.err
     assert len(tiny_bundle.calls) == (0 if offline else 1)
     if quiet:
         assert not result.err
     else:
-        first = "Verifying local rlbp.zip" if offline else "Downloading rlbp.zip"
+        first = "Verifying local rlbp.zip" if offline else "Downloading from S3: rlbp.zip"
         assert (result.err.index(first) < result.err.index("Checking ZIP contents")
                 < result.err.index("Setup [1/1] Installing MLP"))
         assert ("Downloading" in result.err) is not offline
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+@pytest.mark.parametrize("error_type,detail", [("http", "HTTP 503"), ("timeout", "timed out")])
+def test_setup_s3_errors_do_not_expose_endpoint(tmp_path, tiny_bundle, capsys, monkeypatch, quiet, error_type, detail):
+    def fail(request, timeout):
+        tiny_bundle.calls.append(request.full_url)
+        message = f"Could not read {request.full_url} via https://redirect.example.com/path"
+        if error_type == "http":
+            raise HTTPError(request.full_url, 503, message, {}, None)
+        raise URLError(TimeoutError(message))
+
+    monkeypatch.setattr(assets, "build_opener", lambda _: SimpleNamespace(open=fail))
+    monkeypatch.setattr(assets.time, "sleep", lambda _: None)
+    cmd = ["setup", "--components", "model", "--assets-dir", str(tmp_path / "assets"),
+           "--model-dir", str(tmp_path / "model")]
+    assert cli.main(cmd + (["--no-progress"] if quiet else [])) == 2
+    result = capsys.readouterr()
+    assert not result.out
+    assert len(tiny_bundle.calls) == 3
+    assert urlparse(assets.ASSETS["bundle"].url).hostname not in result.err
+    assert "redirect.example.com" not in result.err
+    assert "Cannot download rlbp.zip: S3:" in result.err and detail in result.err
+    assert ("Retrying rlbp.zip from S3" in result.err) is not quiet
 
 
 def test_no_progress_does_not_hide_errors(tmp_path, tiny_bundle, capsys):

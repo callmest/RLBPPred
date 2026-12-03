@@ -12,12 +12,13 @@ from dataclasses import dataclass
 import ctypes
 import errno
 import hashlib
-from http.client import HTTPException, HTTPResponse
+from http.client import HTTPException, HTTPResponse, IncompleteRead
 import json
 import os
 from pathlib import Path, PurePosixPath
 import platform as host_platform
 import shutil
+from ssl import SSLError
 import stat
 import sys
 import tarfile
@@ -145,7 +146,24 @@ def _publish_file(temporary, destination):
 class _TransportFailure(RuntimeError):
     def __init__(self, error, *, retryable):
         super().__init__(str(error))
+        self.error = error
         self.retryable = retryable
+
+
+def _s3_transport_detail(error):
+    # Transport exceptions may contain the bucket hostname or a redirected URL.
+    # Keep the failure actionable without reflecting untrusted exception text.
+    if isinstance(error, HTTPError):
+        return f"HTTP {error.code}"
+    if isinstance(error, URLError):
+        error = error.reason
+    if isinstance(error, TimeoutError):
+        return "connection or read timed out"
+    if isinstance(error, IncompleteRead):
+        return "connection closed before the download finished"
+    if isinstance(error, SSLError):
+        return "TLS connection failed"
+    return "network request failed"
 
 
 def _network_call(method, *args, **kwargs):
@@ -163,12 +181,18 @@ def _download_attempt(opener, url, name, asset, directory, destination, *, timeo
     request = Request(url, headers={"User-Agent": f"RLBPPred/{__version__}", "Accept-Encoding": "identity"})
     temporary = None
     try:
-        with reporter.stage(f"Downloading {asset.filename}", asset.size, transfer=True) as advance:
+        label = f"Downloading from S3: {asset.filename}" if name == "bundle" else f"Downloading {asset.filename}"
+        with reporter.stage(label, asset.size, transfer=True) as advance:
             with _network_call(opener.open, request, timeout=timeout) as response:
                 _https(response.geturl())
                 content_length = response.headers.get("Content-Length")
-                if content_length is not None and int(content_length) != asset.size:
-                    raise ValueError(f"{name}: server Content-Length does not match the pinned size")
+                if content_length is not None:
+                    try:
+                        length = int(content_length)
+                    except ValueError:
+                        raise ValueError(f"{name}: server sent an invalid Content-Length") from None
+                    if length != asset.size:
+                        raise ValueError(f"{name}: server Content-Length does not match the pinned size")
                 # read1 returns available HTTP data without waiting for an entire
                 # block, so the bar can still advance on a slow connection.
                 read = response.read1 if isinstance(response, HTTPResponse) else response.read
@@ -223,33 +247,39 @@ def download_asset(name, cache_dir, *, timeout=60, retries=2, progress=True, _re
         with reporter.stage(f"Verifying cached {asset.filename}", asset.size) as advance:
             return _validate_file(destination, asset, advance=advance)
     opener = build_opener(_HTTPSRedirect())
+    is_s3_bundle = name == "bundle"
+    display_name = asset.filename if is_s3_bundle else name
     failures = []
     for index, url in enumerate(sources):
-        host = urlparse(url).hostname
+        source = "S3" if is_s3_bundle else urlparse(url).hostname
         if index:
-            reporter.message(f"{name}: trying backup source {host}")
+            reporter.message(f"{display_name}: trying backup source {source}")
         for attempt in range(retries + 1):
             try:
                 return _download_attempt(opener, url, name, asset, directory, destination,
                                          timeout=timeout, reporter=reporter)
             except _TransportFailure as exc:
                 if exc.retryable and attempt < retries:
-                    reporter.message(f"Retrying {name} from {host} after a transient download failure")
+                    reporter.message(f"Retrying {display_name} from {source} after a transient download failure")
                     time.sleep(min(attempt + 1, 2))
                     continue
-                failures.append((host, exc))
+                failures.append((source, exc))
                 break
             except ValueError as exc:
                 if len(sources) == 1:
                     raise
-                failures.append((host, exc))
+                failures.append((source, exc))
                 break
             except OSError as exc:
                 # Disk errors or exclusive-publication conflicts are local;
                 # downloading again from a different server cannot fix them.
                 raise RuntimeError(f"Cannot download {name}: {exc}") from exc
-    details = "; ".join(f"{host}: {exc}" for host, exc in failures)
-    raise RuntimeError(f"Cannot download {name}: {details}") from failures[-1][1]
+    details = []
+    for source, exc in failures:
+        detail = _s3_transport_detail(exc.error) if is_s3_bundle and isinstance(exc, _TransportFailure) else str(exc)
+        details.append(f"{source}: {detail}")
+    cause = None if is_s3_bundle else failures[-1][1]
+    raise RuntimeError(f"Cannot download {display_name}: {'; '.join(details)}") from cause
 
 
 def download_saprot(cache_dir, **kwargs):
