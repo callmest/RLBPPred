@@ -1,10 +1,12 @@
 # RLBPPred
 
-`RLBPPred` is a command-line tool for ranking proteins as candidate R-loop-binding proteins. It scores each protein with a pretrained SaProt-650M-AF2 encoder and a 300-member MLP ensemble. Start with a UniProt FASTA file, a local protein structure, or precomputed SaProt embeddings.
+`RLBPPred` is a command-line tool for ranking proteins as candidate R-loop-binding proteins. 
+
+It scores each protein with a pretrained [SaProt-650M-AF2](https://github.com/westlake-repl/Saprot) encoder and a 300-member MLP ensemble. Start with a UniProt FASTA file, a local protein structure, or precomputed SaProt embeddings.
 
 ## Installation
 
-Install the current source with Python 3.10–3.13:
+`RLBPPred` only support local installtion at current time point. Install the current source with Python 3.10–3.13:
 
 ```bash
 conda create -n rlbppred python=3.10
@@ -15,23 +17,20 @@ python -m pip install --find-links https://download.pytorch.org/whl/cpu/torch/ '
 rlbppred setup
 ```
 
-The package requires PyTorch 2.10.0: the `+cpu` build on Linux/Windows or the native, non-CUDA wheel on Apple Silicon. The link in the install command lets pip find those builds; CUDA and ROCm wheels do not satisfy the dependency. Prediction runs on CPU.
-
-The `fasta` extra supports both sequence and structure inputs. On first setup, RLBPPred downloads and verifies one [S3 bundle, `rlbp.zip` (3.33 GB)](https://rlbppred.s3-accelerate.amazonaws.com/models/rlbp.zip), with no AWS account or CLI required. It installs SaProt, the MLP model, and Foldseek for macOS or Linux x86-64 with AVX2. Allow at least 8 GB for the asset bundle and installed files.
-
-Already have the ZIP? Run `rlbppred setup --archive ./rlbp.zip` to install it offline. See [checksums and offline setup](docs/assets.md) and [third-party sources and licenses](THIRD_PARTY_NOTICES.md).
+For broader compatibility, `RLBPPred` imputation runs exclusively on the **CPU**.
 
 ## Usage
-
 ### Examples
 
-**UniProt FASTA.** Each FASTA header must include a UniProt accession. RLBPPred retrieves a full-length structure with a matching sequence from [AlphaFold DB](https://alphafold.ebi.ac.uk/); it does not fold arbitrary sequences.
+1. Use UniProt FASTA as input
+
+Each FASTA header must include a UniProt accession. RLBPPred retrieves a full-length structure with a matching sequence from [AlphaFold DB](https://alphafold.ebi.ac.uk/); it does not fold arbitrary sequences.
 
 ```bash
 rlbppred predict --fasta examples/P49917.fasta --output-dir results_lig4
 ```
 
-**Local structure (PDB or mmCIF).** Score chain A of the bundled ubiquitin PDB file:
+2. Use local structure as input
 
 ```bash
 rlbppred predict --pdb examples/1UBQ.pdb --chain A --output-dir results_1ubq_pdb
@@ -46,7 +45,9 @@ rlbppred predict --pdb 1UBQ.cif --chain A --output-dir results_1ubq_cif
 
 Use a new output directory for each structure or FASTA run. For local structures, only the observed residues in the selected chain are scored. The model was trained on AlphaFold DB structures; experimental B-factors are not treated as pLDDT. Neither prediction accuracy nor the 0.98 screening cutoff has been validated on experimental structures.
 
-**Precomputed embeddings.** To rescore the embeddings saved by the FASTA example without running Foldseek or SaProt again:
+3. Use precomputed embeddings as input
+
+To rescore the embeddings saved by the FASTA example without running Foldseek or SaProt again:
 
 ```bash
 rlbppred predict --embeddings results_lig4/features.npz --output lig4_rescored.csv
@@ -93,18 +94,26 @@ Open `results_lig4/predictions.csv`. With AlphaFold DB structure version 6, the 
 
 The score is rounded here. `probability` is the mean ensemble score, not a calibrated probability of binding. The last two columns flag scores **≥0.5** and **≥0.98** (the default screening cutoff), respectively. A high score prioritizes a protein for follow-up; it does not establish binding.
 
-## Documentation
 
+## Known limitation
+- `RLBPPred` is tested on human and mouse, the compatatbility to other species is unknown
+
+
+## Documentation
 - [Model card](MODEL_CARD.md) and [validation results](VALIDATION.md) — training data, screening cutoff, and checks against reference predictions.
 - [Installation and offline setup](docs/assets.md) — S3 bundle, versions, checksums, and cache locations.
 - [Example inputs](examples/README.md) — file sources and requirements for local structures.
 - [RLBPPred-paper-code](https://github.com/callmest/RLBPPred-paper-code) — training and analysis code for reproducing the paper.
 - [MIT license](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md).
 
+
 ## Acknowledgement
 `RLBPPred` is dependent on the following libraries, we are grateful to all the developers/maintainers:
 - [SaProt](https://github.com/westlake-repl/Saprot): Structure-aware protein language model
 - [Pytorch](https://github.com/pytorch/pytorch): Model training
+- [Safttensors](https://github.com/safetensors/safetensors): Model storage
 - [BioPython](https://github.com/biopython/biopython): IO
+- [Awscli](https://github.com/aws/aws-cli): File download
+- 
 
 
