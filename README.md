@@ -22,7 +22,7 @@ For broader compatibility, `RLBPPred` imputation runs exclusively on the **CPU**
 ## Usage
 ### Examples
 
-1. Use UniProt FASTA as input
+#### 1. Use UniProt FASTA as input
 
 Each FASTA header must include a UniProt accession. RLBPPred retrieves a full-length structure with a matching sequence from [AlphaFold DB](https://alphafold.ebi.ac.uk/); it does not fold arbitrary sequences.
 
@@ -30,7 +30,7 @@ Each FASTA header must include a UniProt accession. RLBPPred retrieves a full-le
 rlbppred predict --fasta examples/P49917.fasta --output-dir results_lig4
 ```
 
-2. Use local structure as input
+#### 2. Use local structure as input
 
 ```bash
 rlbppred predict --pdb examples/1UBQ.pdb --chain A --output-dir results_1ubq_pdb
@@ -45,7 +45,7 @@ rlbppred predict --pdb 1UBQ.cif --chain A --output-dir results_1ubq_cif
 
 Use a new output directory for each structure or FASTA run. For local structures, only the observed residues in the selected chain are scored. The model was trained on AlphaFold DB structures; experimental B-factors are not treated as pLDDT. Neither prediction accuracy nor the 0.98 screening cutoff has been validated on experimental structures.
 
-3. Use precomputed embeddings as input
+#### 3. Use precomputed embeddings as input
 
 To rescore the embeddings saved by the FASTA example without running Foldseek or SaProt again:
 
