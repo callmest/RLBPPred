@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import ctypes
 import errno
 import hashlib
-from http.client import HTTPException
+from http.client import HTTPException, HTTPResponse
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -30,6 +30,7 @@ from zipfile import BadZipFile, ZipFile
 
 from . import __version__
 from .encoder import CHECKPOINT_BYTES, CHECKPOINT_REVISION, CHECKPOINT_SHA256
+from .progress import Progress
 
 
 @dataclass(frozen=True)
@@ -111,7 +112,11 @@ def _directory(path):
     return requested.resolve()
 
 
-def _validate_file(path, asset):
+def _ignore_progress(_count):
+    pass
+
+
+def _validate_file(path, asset, *, advance=_ignore_progress):
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"Cached {asset.filename} is not a regular, non-symlink file")
     digest = hashlib.sha256()
@@ -121,6 +126,7 @@ def _validate_file(path, asset):
             raise ValueError(f"Cached {asset.filename} has the wrong size; move it aside before retrying")
         for block in iter(lambda: handle.read(8 * 1024 * 1024), b""):
             digest.update(block)
+            advance(len(block))
         after = os.fstat(handle.fileno())
     if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
             after.st_size, after.st_mtime_ns, after.st_ctime_ns):
@@ -153,48 +159,45 @@ def _network_call(method, *args, **kwargs):
         raise _TransportFailure(exc, retryable=True) from exc
 
 
-def _download_attempt(opener, url, name, asset, directory, destination, *, timeout, progress):
+def _download_attempt(opener, url, name, asset, directory, destination, *, timeout, reporter):
     request = Request(url, headers={"User-Agent": f"RLBPPred/{__version__}", "Accept-Encoding": "identity"})
     temporary = None
     try:
-        with _network_call(opener.open, request, timeout=timeout) as response:
-            _https(response.geturl())
-            content_length = response.headers.get("Content-Length")
-            if content_length is not None and int(content_length) != asset.size:
-                raise ValueError(f"{name}: server Content-Length does not match the pinned size")
-            digest, total, last_report = hashlib.sha256(), 0, 0
-            with tempfile.NamedTemporaryFile(mode="w+b", prefix=".asset-", dir=directory,
-                                              delete=False) as handle:
-                temporary = Path(handle.name)
-                if progress:
-                    print(f"Downloading {name} from {urlparse(url).hostname} ({asset.size:,} bytes)",
-                          file=sys.stderr)
-                while True:
-                    block = _network_call(response.read, 8 * 1024 * 1024)
-                    if not block:
-                        break
-                    total += len(block)
-                    if total > asset.size:
-                        raise ValueError(f"{name}: download exceeded the pinned byte size")
-                    handle.write(block)
-                    digest.update(block)
-                    if progress and total - last_report >= 128 * 1024 * 1024:
-                        print(f"{name}: {total:,}/{asset.size:,} bytes", file=sys.stderr)
-                        last_report = total
-                if total != asset.size or digest.hexdigest() != asset.sha256:
-                    raise ValueError(f"{name}: downloaded size or SHA-256 mismatch; no asset was published")
-                handle.flush()
-                os.fsync(handle.fileno())
-        _publish_file(temporary, destination)
-        if progress:
-            print(f"Verified {name}", file=sys.stderr)
+        with reporter.stage(f"Downloading {asset.filename}", asset.size, transfer=True) as advance:
+            with _network_call(opener.open, request, timeout=timeout) as response:
+                _https(response.geturl())
+                content_length = response.headers.get("Content-Length")
+                if content_length is not None and int(content_length) != asset.size:
+                    raise ValueError(f"{name}: server Content-Length does not match the pinned size")
+                # read1 returns available HTTP data without waiting for an entire
+                # block, so the bar can still advance on a slow connection.
+                read = response.read1 if isinstance(response, HTTPResponse) else response.read
+                digest, total = hashlib.sha256(), 0
+                with tempfile.NamedTemporaryFile(mode="w+b", prefix=".asset-", dir=directory,
+                                                  delete=False) as handle:
+                    temporary = Path(handle.name)
+                    while True:
+                        block = _network_call(read, 1024 * 1024)
+                        if not block:
+                            break
+                        total += len(block)
+                        if total > asset.size:
+                            raise ValueError(f"{name}: download exceeded the pinned byte size")
+                        handle.write(block)
+                        digest.update(block)
+                        advance(len(block))
+                    if total != asset.size or digest.hexdigest() != asset.sha256:
+                        raise ValueError(f"{name}: downloaded size or SHA-256 mismatch; no asset was published")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            _publish_file(temporary, destination)
         return destination
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
 
 
-def download_asset(name, cache_dir, *, timeout=60, retries=2, progress=True):
+def download_asset(name, cache_dir, *, timeout=60, retries=2, progress=True, _reporter=None):
     """Explicitly download one named pinned asset, or verify and reuse its cache.
 
     Recognized names are the keys of ``ASSETS``. Unknown names, partial or corrupt
@@ -210,28 +213,28 @@ def download_asset(name, cache_dir, *, timeout=60, retries=2, progress=True):
     if isinstance(retries, bool) or not isinstance(retries, int) or not 0 <= retries <= 5:
         raise ValueError("retries must be an integer between zero and five")
     asset = ASSETS[name]
+    reporter = _reporter if _reporter is not None else Progress(enabled=progress)
     sources = (asset.url, *asset.fallback_urls)
     for url in sources:
         _https(url)
     directory = _directory(cache_dir)
     destination = directory / asset.filename
     if destination.exists() or destination.is_symlink():
-        return _validate_file(destination, asset)
+        with reporter.stage(f"Verifying cached {asset.filename}", asset.size) as advance:
+            return _validate_file(destination, asset, advance=advance)
     opener = build_opener(_HTTPSRedirect())
     failures = []
     for index, url in enumerate(sources):
         host = urlparse(url).hostname
-        if index and progress:
-            print(f"{name}: trying backup source {host}", file=sys.stderr)
+        if index:
+            reporter.message(f"{name}: trying backup source {host}")
         for attempt in range(retries + 1):
             try:
                 return _download_attempt(opener, url, name, asset, directory, destination,
-                                         timeout=timeout, progress=progress)
+                                         timeout=timeout, reporter=reporter)
             except _TransportFailure as exc:
                 if exc.retryable and attempt < retries:
-                    if progress:
-                        print(f"Retrying {name} from {host} after a transient download failure",
-                              file=sys.stderr)
+                    reporter.message(f"Retrying {name} from {host} after a transient download failure")
                     time.sleep(min(attempt + 1, 2))
                     continue
                 failures.append((host, exc))
@@ -281,7 +284,7 @@ def _publish_directory(source, destination):
         raise OSError(error, os.strerror(error), str(destination))
 
 
-def _write_verified(reader, writer, asset, *, problem):
+def _write_verified(reader, writer, asset, *, problem, advance=_ignore_progress):
     digest, size = hashlib.sha256(), 0
     for block in iter(lambda: reader.read(8 * 1024 * 1024), b""):
         size += len(block)
@@ -289,6 +292,7 @@ def _write_verified(reader, writer, asset, *, problem):
             raise ValueError(problem)
         writer.write(block)
         digest.update(block)
+        advance(len(block))
     if size != asset.size or digest.hexdigest() != asset.sha256:
         raise ValueError(problem)
     writer.flush()
@@ -300,7 +304,7 @@ def _copy_verified(source, destination, asset):
         _write_verified(reader, writer, asset, problem=f"{asset.filename} cache changed during copying")
 
 
-def _install_model(model_dir, write_member):
+def _install_model(model_dir, write_member, *, advance=_ignore_progress):
     """Install only the two verified strict-MLP release files into a new directory.
 
     An already complete, exact two-file directory is verified and reused. Other
@@ -316,7 +320,7 @@ def _install_model(model_dir, write_member):
         if not requested.is_dir() or {path.name for path in requested.iterdir()} != {asset.filename for asset in expected}:
             raise FileExistsError("Model target exists and is not an exact two-file inference bundle")
         for asset in expected:
-            _validate_file(requested / asset.filename, asset)
+            _validate_file(requested / asset.filename, asset, advance=advance)
         return requested.resolve()
     requested.parent.mkdir(parents=True, exist_ok=True)
     destination = requested.resolve()
@@ -351,7 +355,7 @@ def _foldseek_platform(platform, machine):
     raise ValueError("Pinned Foldseek binaries support Darwin arm64/x86_64 and Linux x86_64 (AVX2) only")
 
 
-def _extract_foldseek(archive_path, output, binary_asset):
+def _extract_foldseek(archive_path, output, binary_asset, *, advance=_ignore_progress):
     """Manually copy one regular member; never use tar extract/extractall."""
     with tarfile.open(archive_path, "r:gz") as archive:
         matches = []
@@ -379,6 +383,7 @@ def _extract_foldseek(archive_path, output, binary_asset):
                     raise ValueError("Foldseek archive binary exceeded its pinned size")
                 writer.write(block)
                 digest.update(block)
+                advance(len(block))
             writer.flush()
             os.fsync(writer.fileno())
         if size != binary_asset.size or digest.hexdigest() != binary_asset.sha256:
@@ -386,7 +391,7 @@ def _extract_foldseek(archive_path, output, binary_asset):
         output.chmod(0o755)
 
 
-def _install_foldseek(cache_dir, get_archive, *, platform=None, machine=None):
+def _install_foldseek(cache_dir, get_archive, *, platform=None, machine=None, advance=_ignore_progress):
     """Install a pinned Foldseek binary, returning cache_dir/foldseek/bin/foldseek.
 
     macOS arm64/x86_64 uses the universal release; Linux x86_64 uses AVX2.
@@ -419,7 +424,7 @@ def _install_foldseek(cache_dir, get_archive, *, platform=None, machine=None):
     if destination.exists():
         if not destination.is_dir() or (destination / "bin").is_symlink():
             raise ValueError("Foldseek cache is not a regular installation directory")
-        _validate_file(binary, binary_asset)
+        _validate_file(binary, binary_asset, advance=advance)
         receipt = destination / "asset.json"
         if receipt.is_symlink() or not receipt.is_file():
             raise ValueError("Foldseek cache is missing its regular provenance receipt; move it aside before retrying")
@@ -431,7 +436,7 @@ def _install_foldseek(cache_dir, get_archive, *, platform=None, machine=None):
     archive_path = get_archive(name, root / "archives")
     staging = Path(tempfile.mkdtemp(prefix=".foldseek-", dir=root))
     try:
-        _extract_foldseek(archive_path, staging / "bin" / "foldseek", binary_asset)
+        _extract_foldseek(archive_path, staging / "bin" / "foldseek", binary_asset, advance=advance)
         with (staging / "asset.json").open("x", encoding="utf-8") as handle:
             json.dump(metadata, handle, indent=2, sort_keys=True, allow_nan=False)
             handle.write("\n")
@@ -466,7 +471,7 @@ def _validate_bundle_layout(bundle):
             raise ValueError(f"rlbp.zip member {member} does not match the pinned size")
 
 
-def setup_from_bundle(assets_dir, model_dir, *, components="all", archive=None):
+def setup_from_bundle(assets_dir, model_dir, *, components="all", archive=None, progress=True):
     """Install the selected components from one authenticated S3 ZIP or a local copy.
 
     Download at most one ZIP, only when a selected component needs it. Never
@@ -474,8 +479,11 @@ def setup_from_bundle(assets_dir, model_dir, *, components="all", archive=None):
     """
     if components not in ("all", "model", "encoder", "foldseek"):
         raise ValueError(f"Unknown setup component: {components}")
-    if components in ("all", "foldseek"):
-        _foldseek_platform(None, None)
+    selected = ("model", "encoder", "foldseek") if components == "all" else (components,)
+    platform_asset = _foldseek_platform(None, None) if "foldseek" in selected else None
+    cache = Path(assets_dir).expanduser()
+    model_dir = Path(model_dir).expanduser()
+    reporter = Progress(enabled=progress)
     installed = {}
     with ExitStack() as stack:
         bundle = None
@@ -484,42 +492,72 @@ def setup_from_bundle(assets_dir, model_dir, *, components="all", archive=None):
             nonlocal bundle
             if bundle is None:
                 if archive is None:
-                    path = download_asset("bundle", assets_dir)
+                    path = download_asset("bundle", assets_dir, _reporter=reporter)
                 else:
-                    path = _validate_file(Path(archive).expanduser(), ASSETS["bundle"])
+                    asset = ASSETS["bundle"]
+                    with reporter.stage("Verifying local rlbp.zip", asset.size) as advance:
+                        path = _validate_file(Path(archive).expanduser(), asset, advance=advance)
                 try:
-                    opened = stack.enter_context(ZipFile(path))
-                    _validate_bundle_layout(opened)
+                    with reporter.stage("Checking ZIP contents"):
+                        opened = stack.enter_context(ZipFile(path))
+                        _validate_bundle_layout(opened)
                 except BadZipFile as exc:
                     raise ValueError(f"Invalid ZIP archive: {path}") from exc
                 bundle = opened
             return bundle
 
-        def write_member(name, path):
+        def write_member(name, path, advance):
             member = _BUNDLE_MEMBERS[name]
             try:
                 with open_bundle().open(member) as reader, path.open("xb") as writer:
                     _write_verified(reader, writer, ASSETS[name],
-                                    problem=f"ZIP member {member} has the wrong size or SHA-256")
+                                    problem=f"ZIP member {member} has the wrong size or SHA-256",
+                                    advance=advance)
             except BadZipFile as exc:
                 raise ValueError(f"Invalid ZIP member: {member}") from exc
 
-        def cache_member(name, directory):
+        def cache_member(name, directory, advance):
             destination = _directory(directory) / ASSETS[name].filename
             if destination.exists() or destination.is_symlink():
-                return _validate_file(destination, ASSETS[name])
+                return _validate_file(destination, ASSETS[name], advance=advance)
             with tempfile.TemporaryDirectory(prefix=".rlbppred-zip-", dir=destination.parent) as staging:
                 path = Path(staging) / destination.name
-                write_member(name, path)
+                write_member(name, path, advance)
                 _publish_file(path, destination)
             return destination
 
         if archive is not None:
             open_bundle()
-        if components in ("all", "model"):
-            installed["model"] = _install_model(model_dir, write_member)
-        if components in ("all", "encoder"):
-            installed["encoder"] = cache_member("saprot", assets_dir)
-        if components in ("all", "foldseek"):
-            installed["foldseek"] = _install_foldseek(assets_dir, cache_member)
+        for index, name in enumerate(selected, 1):
+            prefix = f"Setup [{index}/{len(selected)}]"
+            if name == "model":
+                paths = (model_dir,)
+                label = "MLP"
+                total = sum(ASSETS[key].size for key in ("mlp-weights", "mlp-manifest"))
+            elif name == "encoder":
+                paths = (cache / ASSETS["saprot"].filename,)
+                label = "SaProt"
+                total = ASSETS["saprot"].size
+            else:
+                paths = (cache / "foldseek", cache / "archives" / ASSETS[platform_asset].filename)
+                label = "Foldseek"
+                total = _FOLDSEEK_BINARIES[platform_asset][0]
+            # These are display/preparation hints only. The installers still
+            # authenticate the actual files or reacquire the ZIP if needed.
+            present = [path.exists() or path.is_symlink() for path in paths]
+            if name == "foldseek" and not present[0]:
+                total += ASSETS[platform_asset].size
+            if not any(present):
+                open_bundle()
+            verb = "Checking installed" if present[0] else "Installing"
+            with reporter.stage(f"{prefix} {verb} {label}", total) as advance:
+                if name == "model":
+                    installed[name] = _install_model(
+                        model_dir, lambda key, path: write_member(key, path, advance), advance=advance)
+                elif name == "encoder":
+                    installed[name] = cache_member("saprot", assets_dir, advance)
+                else:
+                    installed[name] = _install_foldseek(
+                        assets_dir, lambda key, directory: cache_member(key, directory, advance),
+                        advance=advance)
     return installed

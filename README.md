@@ -19,6 +19,8 @@ rlbppred setup
 
 For broader compatibility, `RLBPPred` imputation runs exclusively on the **CPU**.
 
+Setup shows the download speed and ETA, followed by progress for verification and installation. Use `rlbppred setup --no-progress` to hide these updates.
+
 ## Usage
 ### Examples
 

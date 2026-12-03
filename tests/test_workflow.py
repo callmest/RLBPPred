@@ -306,7 +306,8 @@ def test_pdb_only_pipeline_receipt_and_csv(source, pipeline, monkeypatch, capsys
 
 
 @pytest.mark.parametrize("offline", [False, True])
-def test_setup_dispatch_uses_requested_cache_and_archive(tmp_path, monkeypatch, capsys, offline):
+@pytest.mark.parametrize("quiet", [False, True])
+def test_setup_dispatch_uses_requested_cache_and_archive(tmp_path, monkeypatch, capsys, offline, quiet):
     from rlbppred import assets
 
     asset_cache = tmp_path / "requested-assets"
@@ -314,17 +315,19 @@ def test_setup_dispatch_uses_requested_cache_and_archive(tmp_path, monkeypatch, 
     archive_path = tmp_path / "downloaded.zip" if offline else None
     calls = []
 
-    def setup_from_bundle(assets_dir, destination, *, components, archive):
-        calls.append((assets_dir, destination, components, archive))
+    def setup_from_bundle(assets_dir, destination, *, components, archive, progress):
+        calls.append((assets_dir, destination, components, archive, progress))
         return {"model": destination}
 
     monkeypatch.setattr(assets, "setup_from_bundle", setup_from_bundle)
     cmd = ["setup", "--components", "model", "--assets-dir", str(asset_cache), "--model-dir", str(model_dir)]
     if archive_path is not None:
         cmd.extend(["--archive", str(archive_path)])
+    if quiet:
+        cmd.append("--no-progress")
     code = cli.main(cmd)
     assert code == 0
-    assert calls == [(asset_cache, model_dir, "model", archive_path)]
+    assert calls == [(asset_cache, model_dir, "model", archive_path, not quiet)]
     assert json.loads(capsys.readouterr().out) == {"model": str(model_dir)}
     assert not asset_cache.exists()
     assert not model_dir.exists()

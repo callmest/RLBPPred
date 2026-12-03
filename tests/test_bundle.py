@@ -11,7 +11,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from rlbppred import assets
+from rlbppred import assets, cli
 
 
 def _sha(data):
@@ -129,6 +129,44 @@ def test_local_zip_install_is_offline_and_only_installs_requested_component(tmp_
     assert not (cache / "SaProt_650M_AF2.pt").exists()
     assert not (cache / "foldseek").exists()
     assert not (cache / "rlbp.zip").exists()
+
+
+@pytest.mark.parametrize("offline", [False, True])
+@pytest.mark.parametrize("quiet", [False, True])
+def test_setup_progress_leaves_stdout_as_json(tmp_path, tiny_bundle, capsys, offline, quiet):
+    cache, model = tmp_path / "assets", tmp_path / "model"
+    cmd = ["setup", "--components", "model", "--assets-dir", str(cache), "--model-dir", str(model)]
+    if offline:
+        archive = tmp_path / "offline.zip"
+        archive.write_bytes(tiny_bundle.bytes)
+        cmd.extend(["--archive", str(archive)])
+    if quiet:
+        cmd.append("--no-progress")
+
+    assert cli.main(cmd) == 0
+    result = capsys.readouterr()
+    assert json.loads(result.out) == {"model": str(model.resolve())}
+    assert "\r" not in result.err
+    assert len(tiny_bundle.calls) == (0 if offline else 1)
+    if quiet:
+        assert not result.err
+    else:
+        first = "Verifying local rlbp.zip" if offline else "Downloading rlbp.zip"
+        assert (result.err.index(first) < result.err.index("Checking ZIP contents")
+                < result.err.index("Setup [1/1] Installing MLP"))
+        assert ("Downloading" in result.err) is not offline
+
+
+def test_no_progress_does_not_hide_errors(tmp_path, tiny_bundle, capsys):
+    archive = tmp_path / "corrupt.zip"
+    archive.write_bytes(b"!" + tiny_bundle.bytes[1:])
+    assert cli.main(["setup", "--components", "model", "--no-progress",
+                     "--archive", str(archive), "--model-dir", str(tmp_path / "model")]) == 2
+    result = capsys.readouterr()
+    assert not result.out
+    assert result.err.startswith("rlbppred: ")
+    assert "SHA-256" in result.err and len(result.err.splitlines()) == 1
+    assert not tiny_bundle.calls
 
 
 def test_subset_install_reuses_downloaded_zip_for_another_component(tmp_path, tiny_bundle):

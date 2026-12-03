@@ -39,6 +39,7 @@ def parser():
     setup = subs.add_parser('setup', help='Install fixed pretrained assets from the S3 ZIP (about 3.33 GB)')
     setup.add_argument('--components', choices=['all', 'model', 'encoder', 'foldseek'], default='all')
     setup.add_argument('--archive', type=Path, help='Install from an existing rlbp.zip without downloading')
+    setup.add_argument('--no-progress', action='store_true', help='Hide progress updates (errors still appear)')
     setup.add_argument('--assets-dir', type=Path, default=default_assets_dir())
     setup.add_argument('--model-dir', type=Path, default=default_model_dir())
     fasta = subs.add_parser('predict-fasta', help='Alias for predict --fasta (AlphaFold DB lookup only)', allow_abbrev=False)
@@ -80,7 +81,8 @@ def _run(args):
     if args.command == 'setup':
         from . import assets
         installed = assets.setup_from_bundle(args.assets_dir, args.model_dir,
-                                             components=args.components, archive=args.archive)
+                                             components=args.components, archive=args.archive,
+                                             progress=not args.no_progress)
         print(json.dumps({name: str(path) for name, path in installed.items()}, indent=2))
         return 0
     if args.command in ('predict-fasta', 'predict'):

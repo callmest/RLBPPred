@@ -11,6 +11,9 @@ The training and paper analysis code is in
 sizes and SHA-256 checksums. It reuses verified files from previous installations.
 Use `--components model`, `--components encoder`, or `--components foldseek` to
 install a subset. If a download is needed, it still uses the same ZIP.
+Setup writes live progress to stderr; when redirected, it emits only stage
+messages. The final JSON stays on stdout. Use `--no-progress` to suppress
+progress without hiding errors.
 Prediction never downloads weights; FASTA prediction retrieves structures from
 AlphaFold DB, while local structure prediction needs no structure download.
 
